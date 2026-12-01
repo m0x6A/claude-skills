@@ -1,6 +1,6 @@
 {
   "name": "issue-picker",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "List the open issues of the current repository, pick one, and start Claude on it here or in a new tmux window.",
   "author": {
     "name": "Mattias Jonsson"
