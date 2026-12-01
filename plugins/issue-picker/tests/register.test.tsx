@@ -1,4 +1,10 @@
 import { expect, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+
+type On = Parameters<TestBody>[1]
+
+// What a typed /issues carries beside its arguments.
+const TYPED = { origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as const
 
 const PANE = {
   plugin: 'issue-picker',
@@ -24,12 +30,12 @@ type Calls = { argv: string[][]; submitted: string[] }
 
 // Stands for the engine and the outside world: gh answers from the fixtures above, tmux
 // succeeds, and TMUX is set or not as the test asks.
-function world(on: Parameters<Parameters<typeof test>[1]>[1], tmux: string | undefined): Calls {
+function world(on: On, tmux: string | undefined): Calls {
   const calls: Calls = { argv: [], submitted: [] }
   on('command.register', () => ({ value: { command: 'issues' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.close', () => ({ value: {} }))
-  on('ui.toast', () => ({ value: {} }))
+  on('ui.close', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/work/repo' }))
   on('env.get', () => ({ value: tmux }))
@@ -40,12 +46,15 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], tmux: string | und
   on('process.run', (_, e) => {
     const argv = [...e.argv]
     calls.argv.push(argv)
-    const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '' } })
+    const ran = (exitCode: number, stdout: string, stderr = '') => ({
+      value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
+    })
+    const ok = (stdout: string) => ran(0, stdout)
     if (argv[0] === 'gh' && argv[1] === 'repo') return ok('o/r\n')
     if (argv[0] === 'gh' && argv[2] === 'list') return ok(JSON.stringify(ISSUES))
     if (argv[0] === 'gh' && argv[2] === 'view') return ok(JSON.stringify(ISSUE_6))
     if (argv[0] === 'tmux') return ok('')
-    return { value: { exitCode: 127, stdout: '', stderr: 'not found' } }
+    return ran(127, '', 'not found')
   })
   return calls
 }
@@ -53,7 +62,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], tmux: string | und
 test('lists open issues, filters them and starts a new tmux window on the pick', async ($, on) => {
   const calls = world(on, '/tmp/tmux-1000/default,1,0')
   await $.session.start({ cwd: '/work/repo', surface: 'terminal', isInteractive: true })
-  await $.command.run({ command: 'issues', args: '' })
+  await $.command.run({ command: 'issues', args: '', ...TYPED })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ key: 'issue-6' })).toBeTruthy()
@@ -78,7 +87,7 @@ test('lists open issues, filters them and starts a new tmux window on the pick',
 test('outside tmux there is no tmux button, and Start here submits the prompt', async ($, on) => {
   const calls = world(on, undefined)
   await $.session.start({ cwd: '/work/repo', surface: 'terminal', isInteractive: true })
-  await $.command.run({ command: 'issues', args: '6' })
+  await $.command.run({ command: 'issues', args: '6', ...TYPED })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ key: 'tmux' })).toBeFalsy()

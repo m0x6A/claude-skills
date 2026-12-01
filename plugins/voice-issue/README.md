@@ -1,16 +1,32 @@
 # voice-issue
 
-Speak a bug, idea or task and get a structured GitHub issue. Run `/voice-issue`, or press the
-**🎙 Speak an issue** button above the prompt. A pane opens and starts recording from your default
-microphone. Press `s` to stop. The note is transcribed locally with faster-whisper (the audio never
-leaves your machine), and Claude drafts a title, labels chosen from the repository's existing labels,
-and a short body you can take straight into planning. Every issue has a Summary and three planning
-sections: **What the change does**, **How we'll know it works** (a checklist) and **What it must not
-break**. When the note says nothing for one of them, the section says so instead of guessing, so the
-gap is visible when you plan. Context, Steps to reproduce and Open questions are added when you gave
-material for them. You review the draft. Type a correction
-to revise it, then press `c` to create it with `gh issue create` in the current repository. The original
-transcript is kept in a collapsed section of the issue.
+Speak a bug, idea or task, answer a few follow-up questions, and get a GitHub issue that is ready
+for planning. Run `/voice-issue`, or press the **🎙 Speak an issue** button above the prompt. A pane
+opens and starts recording from your default microphone. Press `s` to stop. The note is transcribed
+locally with faster-whisper (the audio never leaves your machine).
+
+**Follow-up questions.** Claude then asks up to five short questions about what the note left out:
+the acceptance criteria, the definition of done, what must not break, what is out of scope, and who
+is affected and where. It asks nothing about what you already said, and nothing at all when the note
+covers everything. Answer each one by typing it, or press `v` to speak it (`s` stops). Press `k` to
+skip a question, or `d` to draft with the answers you have so far. If the questions step fails, the
+issue is drafted from the note alone and the pane says why.
+
+**The draft.** Claude writes a title, labels chosen from the repository's existing labels, and a
+short body built from the note and your answers. The body has a Summary and six planning sections:
+**Who is affected and where**, **What the change does**, **How we'll know it works** (the acceptance
+criteria, as a checklist), **What it must not break**, **Out of scope** and **Definition of done** (a
+checklist). When neither the note nor an answer says anything for a section, it reads "Not covered in
+the note; settle this in planning" instead of guessing, so the gap is visible when you plan. Context,
+Steps to reproduce and Open questions are added when you gave material for them. The section names
+are the ones `feature-workflow` (`start-change`, `change-design`, `feature-design`) and `rubato`
+read, so the issue goes into them without rework.
+
+**Create and start.** You review the draft. Type a correction to revise it (your answers are kept),
+then press `c` to create it with `gh issue create` in the current repository. The original note and
+the questions with your answers are kept in a collapsed section of the issue. Press `w` (**Start
+work**) to hand the new issue to this session: it reads the issue with `gh` and makes a plan with you
+before changing any code, through whichever planning skill you have installed.
 
 ## Install
 

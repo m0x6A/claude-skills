@@ -24,6 +24,17 @@ else
   echo "skipped: the claude CLI is not on PATH"
 fi
 
+step "Mod tests (claude plugin test)"
+if command -v claude >/dev/null; then
+  for tests in $(find plugins -mindepth 2 -maxdepth 2 -type d -name tests | sort); do
+    plugin="${tests%/tests}"
+    out="$(claude plugin test "$plugin" 2>&1)" || { echo "$out"; status=1; }
+    echo "$out" | grep -E '^ *[0-9]+ (pass|fail)$' | tr '\n' ' ' | sed "s#^#$plugin: #"; echo
+  done
+else
+  echo "skipped: the claude CLI is not on PATH"
+fi
+
 step "Bundled script tests"
 for tests in $(find plugins -type d -path '*/scripts/tests' | sort); do
   skill="${tests%/scripts/tests}"

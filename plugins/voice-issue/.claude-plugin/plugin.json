@@ -1,7 +1,7 @@
 {
   "name": "voice-issue",
-  "version": "0.3.0",
-  "description": "Speak a note; it is transcribed locally and drafted into a structured GitHub issue you review before it is created.",
+  "version": "0.4.0",
+  "description": "Speak a note and answer a few follow-up questions; it is transcribed locally and drafted into a GitHub issue ready for planning, which you review before it is created.",
   "author": {
     "name": "Mattias Jonsson"
   },
