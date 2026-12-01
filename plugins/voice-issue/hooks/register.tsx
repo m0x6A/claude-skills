@@ -1,16 +1,22 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
-import type { Draft, Session } from '../types'
+import type { Draft, Question, Section, Session } from '../types'
 
 const PANE = 'voice-issue'
 const TITLE = 'Voice → issue'
 const SETUP_HINT = 'Run /voice-issue setup to install what is missing.'
+const MAX_QUESTIONS = 5
 
 const EMPTY: Session = {
   phase: 'idle',
   repo: null,
   transcript: '',
+  questions: [],
+  at: 0,
+  answering: null,
+  answerError: null,
+  notice: null,
   draft: null,
   url: null,
   error: null,
@@ -20,8 +26,17 @@ const EMPTY: Session = {
 
 // Bump the tag when Session's fields change: it declines what an earlier version stored.
 const session = atom({ plugin: 'voice-issue', key: 'session' } as const, EMPTY, {
-  shape: 'session-2',
+  shape: 'session-3',
 })
+
+// Each section a follow-up question may fill, named by the issue heading it fills.
+const SECTIONS: Record<Section, string> = {
+  acceptance: "How we'll know it works",
+  done: 'Definition of done',
+  'must-not-break': 'What it must not break',
+  'out-of-scope': 'Out of scope',
+  affected: 'Who is affected and where',
+}
 
 // The resident transcriber. argv: socket path, model name, idle seconds.
 // Loads the model once, prints "ready", then answers one WAV path per connection with a
@@ -77,10 +92,36 @@ s.sendall((sys.argv[2] + "\\n").encode())
 print(s.makefile().readline().strip())
 `
 
-const SYSTEM = `You turn a spoken voice note into a GitHub issue. The note was transcribed by
-speech recognition, so fix obvious mis-hearings of technical words, drop filler and
-false starts, and keep every concrete fact the speaker gave (names, paths, numbers,
-error text). Never invent facts, steps or requirements the speaker did not say.
+// The questions prompt starts with these words; the tests tell the two model calls apart by them.
+const QUESTIONS = `You ask the follow-up questions that turn a spoken voice note into a GitHub issue
+ready for planning. The note was transcribed by speech recognition. Find what a planner
+would need that the note does not say, and ask the speaker for it.
+
+Answer with one JSON object and nothing else:
+{"questions": [{"section": string, "text": string}]}
+
+- section is one of:
+  "acceptance" (acceptance criteria: observable outcomes that show the change works),
+  "done" (definition of done: what must be finished beyond the acceptance criteria, such as
+    tests, docs, a version bump, a release or a rollout),
+  "must-not-break" (existing behaviour, users or integrations that must keep working),
+  "out-of-scope" (out of scope: what this change deliberately leaves out),
+  "affected" (who is affected and where: who notices the change and which part of the
+    product or code it touches).
+- Ask only about sections the note does not already answer. Ask about acceptance criteria
+  and the definition of done unless the note states them plainly.
+- At most 5 questions, the most important first, one per section.
+- Each question is one short sentence the speaker can answer aloud in a few words; give a
+  concrete example from the note where it helps.
+- Answer {"questions": []} when the note already covers every section.`
+
+const NOT_COVERED = '_Not covered in the note; settle this in planning._'
+
+const SYSTEM = `You turn a spoken voice note, and the speaker's answers to follow-up questions, into
+a GitHub issue. The note and the answers were transcribed by speech recognition or typed,
+so fix obvious mis-hearings of technical words, drop filler and false starts, and keep
+every concrete fact the speaker gave (names, paths, numbers, error text). Never invent
+facts, steps or requirements the speaker did not say.
 
 Write the issue in English.
 
@@ -91,19 +132,25 @@ Answer with one JSON object and nothing else:
 - body: GitHub Markdown that someone can take straight into planning. Keep it short and
   plain; it is a starting point for a plan, not the plan. Sections, in this order:
   "## Summary" (one or two sentences; always present),
+  "## Who is affected and where" (always present: who notices the change and which part
+    of the product or code it touches),
   "## What the change does" (always present: the behaviour after the change, in a few
     bullets; for a bug, what happens now and what should happen instead),
-  "## How we'll know it works" (always present: a "- [ ]" checklist of observable
-    outcomes someone could check by hand or with a test),
+  "## How we'll know it works" (always present: the acceptance criteria, a "- [ ]"
+    checklist of observable outcomes someone could check by hand or with a test),
   "## What it must not break" (always present: existing behaviour, users or integrations
     that must keep working),
+  "## Out of scope" (always present: what this change deliberately leaves out),
+  "## Definition of done" (always present: a "- [ ]" checklist of what must be finished
+    beyond the acceptance criteria, such as tests, docs, a version bump, a release),
   "## Context" (optional: why, background, where it happens),
   "## Steps to reproduce" (optional, numbered, for bugs),
   "## Open questions" (optional: things the speaker was unsure about).
-  The three middle sections are always present even when the note says nothing for them:
-  then write exactly "_Not covered in the note; settle this in planning._" as the section
-  body instead of guessing. Only fill them from what the speaker said or what follows
-  directly from it; omit the optional sections when the note gives no material for them.
+  The six sections after Summary are always present even when neither the note nor an
+  answer says anything for them: then write exactly "${NOT_COVERED}" as the section
+  body instead of guessing. Only fill them from what the speaker said, in the note or in
+  an answer, or what follows directly from it; omit the optional sections when there is
+  no material for them.
 - labels: zero or more names chosen ONLY from the repository's labels listed in the prompt.`
 
 type Running = { wav: string; ended: Promise<void> }
@@ -238,6 +285,48 @@ async function transcribe($: Engine, wav: string): Promise<string> {
   return (reply.text ?? '').trim()
 }
 
+// Starts the recorder on a fresh WAV in its own temporary folder and takes the one recording
+// slot. onFail runs when the recorder cannot start; the slot is freed first, so a later
+// recording is never silently refused.
+async function startRecorder($: Engine, name: string, onFail: (error: string) => Promise<void>): Promise<boolean> {
+  const tmp = await makeTempDir($)
+  if (!tmp) {
+    await onFail('Could not create a temporary file for the recording.')
+    return false
+  }
+  const wav = `${tmp}/${name}`
+  const argv = await recorderArgv($, wav)
+  const me: Running = { wav, ended: Promise.resolve() }
+  me.ended = (async () => {
+    try {
+      const child = $.process.spawn({ argv })
+      for await (const _ of child) {
+        // The recorder writes nothing we need; the loop is the child's life.
+      }
+    } catch (err) {
+      if (recording === me) recording = null
+      await onFail(`${argv[0]} could not start (${String(err)}). ${SETUP_HINT}`)
+    }
+  })()
+  recording = me
+  return true
+}
+
+// Stops the recording in the slot and transcribes it. SIGINT lets the recorder finish the
+// WAV header; the spawn loop then ends by itself. The WAV's folder is removed either way.
+async function stopRecorder($: Engine): Promise<string | null> {
+  const running = recording
+  if (!running) return null
+  recording = null
+  await tryRun($, ['pkill', '-INT', '-f', running.wav])
+  await running.ended
+  try {
+    return await transcribe($, running.wav)
+  } finally {
+    void tryRun($, ['rm', '-rf', running.wav.slice(0, running.wav.lastIndexOf('/'))])
+  }
+}
+
 async function start($: Engine) {
   if (recording) return
   await set($, { ...EMPTY, phase: 'recording' })
@@ -251,57 +340,104 @@ async function start($: Engine) {
     labels = r.exitCode === 0 ? r.stdout.split('\n').map(l => l.trim()).filter(Boolean) : []
   })
   void ensureWorker($).catch(() => {})
-
-  const tmp = await makeTempDir($)
-  if (!tmp) return fail($, 'Could not create a temporary file for the recording.')
-  const wav = `${tmp}/note.wav`
-  const argv = await recorderArgv($, wav)
-
-  const ended = (async () => {
-    try {
-      const child = $.process.spawn({ argv })
-      for await (const _ of child) {
-        // The recorder writes nothing we need; the loop is the child's life.
-      }
-    } catch (err) {
-      await fail($, `${argv[0]} could not start (${String(err)}). ${SETUP_HINT}`)
-    }
-  })()
-  recording = { wav, ended }
+  await startRecorder($, 'note.wav', error => fail($, error))
 }
 
 async function stop($: Engine) {
-  const running = recording
-  if (!running) return
-  recording = null
-  // SIGINT lets the recorder finish the WAV header; the spawn loop then ends by itself.
-  await tryRun($, ['pkill', '-INT', '-f', running.wav])
-  await running.ended
-
+  if (!recording) return
+  const pending = stopRecorder($)
   await set($, { phase: 'transcribing' })
-  let transcript: string
+  let transcript: string | null
   try {
-    transcript = await transcribe($, running.wav)
+    transcript = await pending
   } catch (err) {
     return fail($, `Transcription failed:\n${(err as Error).message}\n${SETUP_HINT}`)
-  } finally {
-    void tryRun($, ['rm', '-rf', running.wav.replace(/\/note\.wav$/, '')])
   }
   if (!transcript) return fail($, 'Nothing was heard. Check the microphone and try again.')
 
   await set($, { transcript })
-  await draft($, transcript, null)
+  await ask($, transcript)
 }
 
-async function draft($: Engine, transcript: string, revise: string | null) {
+// Asks the model what the note leaves out. No questions, or a failed call, goes straight to
+// the draft: the questions help, but they never stand between the person and the issue.
+async function ask($: Engine, transcript: string) {
+  await set($, { phase: 'asking' })
+  const reply = await $.model.complete({
+    model: draftModel,
+    system: QUESTIONS,
+    prompt: `Voice note transcript:\n"""\n${transcript}\n"""`,
+    maxTokens: 1000,
+    effort: 'low',
+    timeoutMs: 60_000,
+  })
+  const questions = reply.isAnswered ? parseQuestions(reply.text) : null
+  if (!questions) {
+    const reason = reply.isAnswered ? `unusable reply: ${reply.text.slice(0, 200)}` : reply.reason
+    $.ui.log(`voice-issue: follow-up questions unavailable: ${reason}`)
+    await set($, { notice: `Couldn't get follow-up questions (${reason}); drafted from the note.` })
+    return draft($, null)
+  }
+  if (questions.length === 0) return draft($, null)
+  await set($, { phase: 'refining', questions, at: 0 })
+}
+
+// Records the person's answer to the question shown and moves on; past the last, drafts.
+async function answer($: Engine, patch: Partial<Question>) {
+  const s = await read($, session)
+  if (s.phase !== 'refining') return
+  const questions = s.questions.map((q, i) => (i === s.at ? { ...q, ...patch } : q))
+  const at = s.at + 1
+  await set($, { questions, at, answerError: null })
+  if (at >= questions.length) await draft($, null)
+}
+
+async function answerFailed($: Engine, error: string) {
+  $.ui.log(`voice-issue: spoken answer failed: ${error}`)
+  await set($, { answering: null, answerError: error })
+}
+
+async function speakAnswer($: Engine) {
+  const s = await read($, session)
+  if (recording || s.phase !== 'refining' || s.answering) return
+  await set($, { answering: 'recording', answerError: null })
+  void ensureWorker($).catch(() => {})
+  await startRecorder($, 'answer.wav', error => answerFailed($, error))
+}
+
+async function stopAnswer($: Engine) {
+  if (!recording) return
+  const pending = stopRecorder($)
+  await set($, { answering: 'transcribing' })
+  let text: string | null
+  try {
+    text = await pending
+  } catch (err) {
+    return answerFailed($, `Transcription failed: ${(err as Error).message}. Type the answer, or ${SETUP_HINT.toLowerCase()}`)
+  }
+  if (!text) return answerFailed($, 'Nothing was heard. Try again, or type the answer.')
+  await set($, { answering: null })
+  await answer($, { answer: text })
+}
+
+// The questions that were put to the person, with what they said; for the draft and the issue.
+function asked(s: Session): Question[] {
+  return s.questions.filter(q => q.answer !== null || q.isSkipped)
+}
+
+async function draft($: Engine, revise: string | null) {
   await set($, { phase: 'drafting' })
-  const current = (await read($, session)).draft
+  const s = await read($, session)
+  const answers = asked(s).filter(q => q.answer !== null)
   const prompt = [
     `Repository labels: ${labels.length ? labels.join(', ') : '(none; return an empty list)'}`,
-    `Voice note transcript:\n"""\n${transcript}\n"""`,
-    revise && current
-      ? `Current draft:\n${JSON.stringify(current)}\n\nRevise it as asked: ${revise}`
+    `Voice note transcript:\n"""\n${s.transcript}\n"""`,
+    answers.length
+      ? `Follow-up answers from the speaker:\n${answers
+          .map(q => `- Q (${SECTIONS[q.section]}): ${q.text}\n  A: ${q.answer}`)
+          .join('\n')}`
       : '',
+    revise && s.draft ? `Current draft:\n${JSON.stringify(s.draft)}\n\nRevise it as asked: ${revise}` : '',
   ]
     .filter(Boolean)
     .join('\n\n')
@@ -325,7 +461,11 @@ async function create($: Engine) {
   const s = await read($, session)
   if (!s.draft) return
   await set($, { phase: 'creating' })
-  const body = `${s.draft.body.trim()}\n\n<details><summary>Original voice note</summary>\n\n${s.transcript}\n\n</details>\n`
+  const qa = asked(s)
+    .map(q => `- *${q.text}* (${SECTIONS[q.section]})\n  ${q.answer ?? '_skipped_'}`)
+    .join('\n')
+  const note = qa ? `${s.transcript}\n\n**Follow-up questions**\n\n${qa}` : s.transcript
+  const body = `${s.draft.body.trim()}\n\n<details><summary>Original voice note</summary>\n\n${note}\n\n</details>\n`
   const argv = ['gh', 'issue', 'create', '--title', s.draft.title, '--body-file', '-']
   for (const label of s.draft.labels) argv.push('--label', label)
   const made = await $.process.run(argv, { stdin: body, timeoutMs: 60_000 })
@@ -334,6 +474,34 @@ async function create($: Engine) {
   await set($, { phase: 'done', url })
   $.ui.toast(`Issue created: ${url}`)
   $.ui.log(`voice-issue: created ${url}`)
+}
+
+// Hands the created issue to this session with the prompt issue-picker uses, so whichever
+// planning skill is installed (start-change, rubato) picks it up. The pane closes and the
+// session resets only once the prompt has entered; a dropped prompt leaves the issue shown.
+let isStarting = false
+async function startWork($: Engine) {
+  const s = await read($, session)
+  if (isStarting || s.phase !== 'done' || !s.url || !s.repo || !s.draft) return
+  const n = Number(/\/issues\/(\d+)\/?$/.exec(s.url)?.[1])
+  if (!n) return
+  isStarting = true
+  try {
+    const text =
+      `Work on issue #${n} in ${s.repo}: "${s.draft.title}". Read it first with ` +
+      `\`gh issue view ${n} --repo ${s.repo} --comments\`, then make a plan and check it with me ` +
+      'before you change any code.'
+    const r = await $.prompt.submit({ text })
+    if ('drop' in r) {
+      $.ui.log(`voice-issue: start work dropped for ${s.url}: ${r.drop}`)
+      $.ui.toast(`Couldn't start work: ${r.drop}`)
+      return
+    }
+    await $.ui.close({ id: PANE })
+    await set($, EMPTY)
+  } finally {
+    isStarting = false
+  }
 }
 
 async function speak($: Engine) {
@@ -459,6 +627,7 @@ export const register: Register = (on, options) => {
   worker = null
   labels = []
   python = null
+  isStarting = false
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -466,9 +635,15 @@ export const register: Register = (on, options) => {
       description: 'Speak a note and turn it into a structured GitHub issue ("setup" checks and installs what it needs)',
       argumentHint: '[setup]',
     })
-    // A reload drops the recorder and the transcriber; clear any step left half done.
+    // A reload drops the recorder and the transcriber; clear any step left half done. The
+    // questions live in the atom, so they survive; only an answer being recorded is dropped.
     const s = await read($, session)
-    if (s.phase !== 'review' && s.phase !== 'done') await set($, EMPTY)
+    if (s.phase === 'refining') {
+      const live = recording
+      recording = null
+      if (live) await tryRun($, ['pkill', '-INT', '-f', live.wav])
+      if (s.answering) await set($, { answering: null })
+    } else if (s.phase !== 'review' && s.phase !== 'done') await set($, EMPTY)
     return next(e)
   })
 
@@ -497,12 +672,28 @@ export const register: Register = (on, options) => {
       return (
         <Box gap={1}>
           <Text color="red">● Recording</Text>
-          <Button key="band-stop" label="■ Stop and draft" variant="primary" onPress={() => void stop($)} />
+          <Button key="band-stop" label="■ Stop" variant="primary" onPress={() => void stop($)} />
         </Box>
       )
     }
-    if (s.phase === 'transcribing' || s.phase === 'drafting' || s.phase === 'creating') {
+    if (s.phase === 'transcribing' || s.phase === 'asking' || s.phase === 'drafting' || s.phase === 'creating') {
       return <Text dimColor>🎙 {s.phase}…</Text>
+    }
+    if (s.phase === 'refining') {
+      if (s.answering === 'recording') {
+        return (
+          <Box gap={1}>
+            <Text color="red">● Recording your answer</Text>
+            <Button key="band-stop-answer" label="■ Stop answer" variant="primary" onPress={() => void stopAnswer($)} />
+          </Box>
+        )
+      }
+      return (
+        <Box gap={1}>
+          <Text dimColor>🎙 Question {Math.min(s.at + 1, s.questions.length)} of {s.questions.length}:</Text>
+          <Button key="band-questions" label="Answer questions" onPress={() => void open($)} />
+        </Box>
+      )
     }
     if (s.phase === 'setup' && !s.isSetupDone) return <Text dimColor>🎙 setting up…</Text>
     if (s.phase === 'review') {
@@ -549,11 +740,58 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column" gap={1}>
             {repo}
             <Text color="red">● Recording… speak now.</Text>
-            <Button key="stop" label="Stop and draft" hotkey="s" variant="primary" autoFocus onPress={() => void stop($)} />
+            <Button key="stop" label="Stop" hotkey="s" variant="primary" autoFocus onPress={() => void stop($)} />
           </Box>
         )
       case 'transcribing':
         return <Text dimColor>Transcribing locally with faster-whisper ({whisperModel})…</Text>
+      case 'asking':
+        return (
+          <Box flexDirection="column" gap={1}>
+            <Text dimColor>Looking for what the note leaves out…</Text>
+            <Text dimColor>Heard: {s.transcript}</Text>
+          </Box>
+        )
+      case 'refining': {
+        const q = s.questions[s.at]
+        if (!q) return <Text dimColor>Drafting…</Text>
+        return (
+          <Box flexDirection="column" gap={1}>
+            {repo}
+            <Text dimColor>
+              Question {s.at + 1} of {s.questions.length} · {SECTIONS[q.section]}
+            </Text>
+            <Text bold>{q.text}</Text>
+            {s.answerError && <Text color="red">{s.answerError}</Text>}
+            {s.answering === 'recording' ? (
+              <Box flexDirection="column" gap={1}>
+                <Text color="red">● Recording your answer… speak now.</Text>
+                <Button key="stop-answer" label="Stop answer" hotkey="s" variant="primary" autoFocus onPress={() => void stopAnswer($)} />
+              </Box>
+            ) : s.answering === 'transcribing' ? (
+              <Text dimColor>Transcribing your answer…</Text>
+            ) : (
+              <Box flexDirection="column" gap={1}>
+                <Input
+                  key="answer"
+                  autoFocus
+                  label="Your answer"
+                  placeholder="Type it, or speak it"
+                  submitLabel="Next"
+                  onSubmit={text => {
+                    if (text.trim()) void answer($, { answer: text.trim() })
+                  }}
+                />
+                <Box gap={2}>
+                  <Button key="speak-answer" label="🎙 Speak answer" hotkey="v" variant="primary" onPress={() => void speakAnswer($)} />
+                  <Button key="skip" label="Skip" hotkey="k" onPress={() => void answer($, { isSkipped: true })} />
+                  <Button key="draft-now" label="Draft now" hotkey="d" onPress={() => void draft($, null)} />
+                </Box>
+              </Box>
+            )}
+          </Box>
+        )
+      }
       case 'drafting':
         return (
           <Box flexDirection="column" gap={1}>
@@ -567,7 +805,10 @@ export const register: Register = (on, options) => {
         return (
           <Box flexDirection="column" gap={1}>
             <Text color="green">Created {s.url}</Text>
-            <Button key="again" label="Record another" hotkey="r" autoFocus onPress={() => void start($)} />
+            <Box gap={2}>
+              <Button key="start" label="Start work" hotkey="w" variant="primary" autoFocus onPress={() => void startWork($)} />
+              <Button key="again" label="Record another" hotkey="r" onPress={() => void start($)} />
+            </Box>
           </Box>
         )
       case 'error':
@@ -588,6 +829,7 @@ export const register: Register = (on, options) => {
             {repo}
             <Text bold>{d.title}</Text>
             {d.labels.length > 0 && <Text dimColor>Labels: {d.labels.join(', ')}</Text>}
+            {s.notice && <Text dimColor>{s.notice}</Text>}
             <Markdown text={d.body} />
             <Input
               key="revise"
@@ -595,7 +837,7 @@ export const register: Register = (on, options) => {
               placeholder="e.g. it's a bug, not a feature; add that it only fails on Safari"
               submitLabel="Revise"
               onSubmit={text => {
-                if (text.trim()) void draft($, s.transcript, text.trim())
+                if (text.trim()) void draft($, text.trim())
               }}
             />
             <Box gap={2}>
@@ -608,6 +850,31 @@ export const register: Register = (on, options) => {
       }
     }
   })
+}
+
+// The questions in a reply, at most MAX_QUESTIONS, unknown sections dropped; null when the
+// reply holds no questions list at all.
+function parseQuestions(text: string): Question[] | null {
+  const from = text.indexOf('{')
+  const to = text.lastIndexOf('}')
+  if (from < 0 || to <= from) return null
+  try {
+    const raw = JSON.parse(text.slice(from, to + 1)) as { questions?: unknown }
+    if (!Array.isArray(raw.questions)) return null
+    return raw.questions
+      .filter(
+        (q): q is { section: Section; text: string } =>
+          typeof q === 'object' && q !== null &&
+          typeof (q as { section?: unknown }).section === 'string' &&
+          Object.hasOwn(SECTIONS, (q as { section: string }).section) &&
+          typeof (q as { text?: unknown }).text === 'string' &&
+          (q as { text: string }).text.trim() !== '',
+      )
+      .slice(0, MAX_QUESTIONS)
+      .map(q => ({ section: q.section, text: q.text.trim(), answer: null, isSkipped: false }))
+  } catch {
+    return null
+  }
 }
 
 function parseDraft(text: string, known: readonly string[]): Draft | null {
