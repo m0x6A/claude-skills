@@ -165,25 +165,25 @@ sequenceDiagram
 
 ## 5. Tasks
 
-- [ ] **T1** — test world and guards for today's flow · serves N1, N2, N5
+- [x] **T1** — test world and guards for today's flow · serves N1, N2, N5
   - Test: `review, revise and create still work`, `unknown labels are dropped`, `band shows the right button per phase` — pass today; pin the create argv, label filtering and the band. Fakes: `process.spawn` (recorder runs until `pkill -INT`; worker prints `ready`), `process.run` (`gh repo view`, `gh label list`, the CLIENT reply `{"text": …}`, `gh issue create` → url), `model.complete` (queued replies).
   - Files: `plugins/voice-issue/tests/register.test.tsx`
-- [ ] **T2** — run mod tests in CI · serves N1–N6
+- [x] **T2** — run mod tests in CI · serves N1–N6
   - Check: `tools/validate.sh --fast` runs `claude plugin test` for `plugins/*/tests` and reports `issue-picker` and `voice-issue`; same step in `validate.yml`. CI pins `@anthropic-ai/claude-code@2.1.307` (`validate.yml:46`) and `plugin test` was confirmed only on 2.1.333: check the pinned version has it, or raise the pin.
   - Files: `tools/validate.sh`, `.github/workflows/validate.yml`
-- [ ] **T3** — ask questions before drafting · serves S1, S2, S7, AC1, AC2, O1, N3
+- [x] **T3** — ask questions before drafting · serves S1, S2, S7, AC1, AC2, O1, N3
   - Test first: `asks follow-up questions before drafting`, `questions prompt asks about the planning gaps`, `no questions goes straight to the draft`, `questions failure falls back to the draft`, `reload keeps the questions and drops a live answer recording` — fail today: Stop goes straight to `drafting` and there is no `QUESTIONS` prompt.
   - Files: `register.tsx` (`QUESTIONS`, `ask()`, `parseQuestions`, phases), `types/index.d.ts` (shape `session-3`)
-- [ ] **T4** — answer, skip, speak, draft now · serves S3, N4, O2
+- [x] **T4** — answer, skip, speak, draft now · serves S3, N4, O2
   - Test first: `typed, skipped and spoken answers`, `spoken answer failure keeps the answers` — fail today: no refining pane. Fixture that makes it fail on purpose: the second recorder spawn is the answer's, so a test that only typed answers could not pass N4's single-worker assertion by accident; the failure test's worker replies `{"error": …}` only for the answer WAV.
   - Files: `register.tsx` (refining pane, `start`/`stop` with a target: note or answer; answer failures stay in `refining`; cleanup by `dirname`)
-- [ ] **T5** — draft with answers, new sections, Q/A in the issue · serves S4, S5, N6, N7, AC3, AC4
+- [x] **T5** — draft with answers, new sections, Q/A in the issue · serves S4, S5, N6, N7, AC3, AC4
   - Test first: `draft prompt keeps the downstream headings`, `created issue carries the answers`, `revise keeps the answers` — fail today: `SYSTEM` lacks Who is affected, Out of scope, Definition of done; body and revise prompt have no Q/A.
   - Files: `register.tsx` (`SYSTEM`, `draft()` reads the Q/A from the session on every call, `create()`)
-- [ ] **T6** — Start work · serves S6, O3
+- [x] **T6** — Start work · serves S6, O3
   - Test first: `Start work submits the issue prompt`, `Start work dropped keeps the issue` — fail today: no `start` button in `done`.
   - Files: `register.tsx` (`startWork()` awaits `prompt.submit`, resets only on `{ text }`; `starting` flag; done pane)
-- [ ] **T7** — docs and version · serves S1–S6 (users learn the flow)
+- [x] **T7** — docs and version · serves S1–S6 (users learn the flow)
   - Check: `tools/validate.sh --fast` passes (version bump, both READMEs).
   - Files: `plugins/voice-issue/README.md`, `plugin.json`, `marketplace.json`, `README.md`
 
@@ -206,6 +206,7 @@ tools/validate.sh --fast
 - **D1** — Questions before the draft, one at a time · because the issue's AC1 asks for questions "instead of producing the issue immediately", and one at a time works with a spoken answer · rejected: draft first, then questions for "Not covered" sections.
 - **D2** — Keep the heading "How we'll know it works" for the acceptance criteria instead of renaming it "Acceptance criteria" · because `rubato` matches Rubato's issue headings word for word and `change-design` already reads the criteria from it · rejected: an "Acceptance criteria" heading (breaks N6).
 - **D3** — Start work submits the `issue-picker` prompt wording in this session, naming no skill · because it works with or without `feature-workflow`/`rubato` installed, and their descriptions trigger on "make a plan" · rejected: a hard-coded `/start-change` (fails when the plugin is absent); a tmux window (issue-picker already does that).
+- **D5** — Raise the CI pin to Claude Code 2.1.333, the version the tests were written on (asked for by the approver, 2026-12-01) · because 2.1.307 may lack `claude plugin test` · consequence: 2.1.333's `validate --strict` type-checks test files, so `issue-picker`'s existing test fakes were retyped (0.1.1) · rejected: keeping 2.1.307 and checking whether it has the subcommand.
 - **D4** — No feature-workflow profile in this repo yet: defaults used (`features/`, `features/README.md`, `feature/<N>-<slug>`, core + AI packs) · because one small change does not justify the profile setup · rejected: writing the profile first.
 
 ## Review outcome
