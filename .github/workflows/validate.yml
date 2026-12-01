@@ -37,20 +37,30 @@ jobs:
           fi
 
   manifests:
-    name: Plugin manifests (claude plugin validate)
+    name: Plugin manifests and mod tests (claude plugin validate, claude plugin test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm install --global @anthropic-ai/claude-code@2.1.307
+      - run: npm install --global @anthropic-ai/claude-code@2.1.333
       - name: Validate the marketplace and each plugin, warnings as errors
         run: |
           claude plugin validate . --strict
           for plugin in plugins/*/; do
             claude plugin validate "$plugin" --strict
           done
+      - name: Run each mod's tests (claude plugin test)
+        run: |
+          status=0
+          for tests in $(find plugins -mindepth 2 -maxdepth 2 -type d -name tests | sort); do
+            plugin="${tests%/tests}"
+            echo "::group::$plugin"
+            claude plugin test "$plugin" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
 
   diagrams:
     name: Mermaid diagrams render
